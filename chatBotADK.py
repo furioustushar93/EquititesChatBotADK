@@ -1,46 +1,37 @@
 """
-MicroPort (0853.HK) multi-agent chatbot built with Google's Agent Development Kit (ADK)
-with **persistent memory** and an **interactive Streamlit UI**.
+MicroPort (0853.HK) FastAPI Chatbot with Chart Visualizations
+Multi-agent chatbot with persistent memory and chart generation
 
-Agents:
-  1) GreeterAgent – handles greetings/short messages
-  2) AnalystAgent – analytical Q&A (stock-analyst style)
-  3) NewsAgent – recent news / HKEX filings (via Google Search tool)
-
-Memory:
-  - SQLite-backed user memory (preferences + last N turns)
-  - Tools: memory_get, memory_set, memory_recent_topics (usable by all agents)
-
-UI:
-  - Streamlit chat with: quick actions (Snapshot / 1Y Return / Headlines),
-    memory panel (view/update prefs), and a price chart (6M) for 0853.HK.
+New Features:
+  - Chart generation for price history, returns, volume
+  - Base64 encoded images returned in API responses
+  - Support for multiple chart types (line, candlestick, bar)
 
 Installation:
-  pip install google-genai yfinance streamlit python-dotenv
+  pip install fastapi uvicorn google-genai yfinance python-dotenv pydantic matplotlib pandas plotly kaleido
 
 Setup:
   export GOOGLE_API_KEY=your_api_key_here
 
-Run (CLI):
-  python microport_adk_bot.py --once "Latest news on 0853.HK?"
-
-Run (UI):
-  streamlit run microport_adk_bot.py
-
-Notes:
-- This is NOT financial advice. Market data may be delayed.
-- Swap yfinance with a production market-data provider as needed.
+Run:
+  python microport_fastapi.py
 """
 from __future__ import annotations
 import os
 import sqlite3
 import datetime as dt
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
-import uuid
 import json
+import uuid
+import base64
+from io import BytesIO
 
-# ===== Google GenAI imports (correct ADK imports) =====
+from fastapi import FastAPI, HTTPException, Header
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+import uvicorn
+
+# ===== Google GenAI imports =====
 try:
     from google import genai
     from google.genai import types
@@ -50,23 +41,270 @@ except ImportError as e:
     print("Install with: pip install google-genai")
     exit(1)
 
-# ===== Optional market data via yfinance =====
+# ===== Visualization imports =====
+try:
+    import matplotlib
+    matplotlib.use('Agg')  # Non-interactive backend
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.figure import Figure
+except ImportError:
+    print("Warning: matplotlib not available. Install with: pip install matplotlib")
+    plt = None
+
+try:
+    import plotly.graph_objects as go
+    import plotly.io as pio
+except ImportError:
+    print("Warning: plotly not available. Install with: pip install plotly kaleido")
+    go = None
+
+# ===== Market data via yfinance =====
 try:
     import yfinance as yf
+    import pandas as pd
 except Exception:
     yf = None
+    pd = None
 
-HK_SYMBOL = "0853.HK"  # MicroPort Scientific on HKEX
+HK_SYMBOL = "0853.HK"
 DB_PATH = os.getenv("ADK_MEM_DB", "./microport_memory.db")
 
 # Initialize Google GenAI client
-API_KEY = os.getenv("GOOGLE_API_KEY")
+API_KEY = "AIzaSyAuDSD2Q0gHdG3kGTo-gnCFTSXR_W4hICE"
 if not API_KEY:
     print("ERROR: GOOGLE_API_KEY environment variable not set!")
-    print("Get your key from: https://aistudio.google.com/app/apikey")
     exit(1)
 
 client = genai.Client(api_key=API_KEY)
+
+# ============================================================
+# FastAPI App Setup
+# ============================================================
+app = FastAPI(
+    title="MicroPort HKEX Chatbot API with Visualization",
+    description="Multi-agent chatbot for MicroPort (0853.HK) stock analysis with charts",
+    version="2.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ============================================================
+# Pydantic Models
+# ============================================================
+class ChatRequest(BaseModel):
+    message: str = Field(..., description="User message")
+    user_id: Optional[str] = Field(default="user-1", description="User identifier")
+    
+class ChartData(BaseModel):
+    type: str = Field(..., description="Chart type (line, candlestick, bar)")
+    title: str = Field(..., description="Chart title")
+    image_base64: str = Field(..., description="Base64 encoded image")
+    format: str = Field(default="png", description="Image format")
+
+class ChatResponse(BaseModel):
+    response: str = Field(..., description="Bot response")
+    user_id: str = Field(..., description="User identifier")
+    timestamp: str = Field(..., description="Response timestamp")
+    agent: str = Field(..., description="Agent that handled the request")
+    chart: Optional[ChartData] = Field(None, description="Chart visualization if applicable")
+    
+class PreferenceRequest(BaseModel):
+    key: str = Field(..., description="Preference key")
+    value: str = Field(..., description="Preference value")
+    
+class PreferenceResponse(BaseModel):
+    success: bool
+    user_id: str
+    key: str
+    value: str
+    
+class MemoryResponse(BaseModel):
+    user_id: str
+    preferences: Dict[str, str]
+    recent_turns: List[Dict[str, str]]
+    
+class SnapshotResponse(BaseModel):
+    symbol: str
+    data: Dict[str, Any]
+    timestamp: str
+
+# ============================================================
+# Chart Generation Functions
+# ============================================================
+def create_price_chart(symbol: str = HK_SYMBOL, period: str = "1y", chart_type: str = "line") -> Optional[str]:
+    """Generate price chart and return as base64 encoded string"""
+    if yf is None or plt is None:
+        return None
+    
+    try:
+        tk = yf.Ticker(symbol)
+        hist = tk.history(period=period)
+        
+        if hist is None or hist.empty:
+            return None
+        
+        fig, ax = plt.subplots(figsize=(12, 6))
+        
+        if chart_type == "candlestick" and go is not None:
+            # Use plotly for candlestick
+            fig_plotly = go.Figure(data=[go.Candlestick(
+                x=hist.index,
+                open=hist['Open'],
+                high=hist['High'],
+                low=hist['Low'],
+                close=hist['Close']
+            )])
+            fig_plotly.update_layout(
+                title=f"{symbol} Price Chart ({period})",
+                yaxis_title="Price (HKD)",
+                xaxis_title="Date",
+                template="plotly_white"
+            )
+            img_bytes = pio.to_image(fig_plotly, format="png")
+            return base64.b64encode(img_bytes).decode('utf-8')
+        else:
+            # Use matplotlib for line chart
+            ax.plot(hist.index, hist['Close'], linewidth=2, color='#2E86AB')
+            ax.fill_between(hist.index, hist['Close'], alpha=0.3, color='#2E86AB')
+            
+            ax.set_title(f"{symbol} Price Chart ({period})", fontsize=16, fontweight='bold')
+            ax.set_xlabel("Date", fontsize=12)
+            ax.set_ylabel("Price (HKD)", fontsize=12)
+            ax.grid(True, alpha=0.3)
+            
+            # Format x-axis dates
+            ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
+            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+            plt.xticks(rotation=45)
+            
+            plt.tight_layout()
+            
+            # Convert to base64
+            buffer = BytesIO()
+            plt.savefig(buffer, format='png', dpi=150, bbox_inches='tight')
+            buffer.seek(0)
+            image_base64 = base64.b64encode(buffer.read()).decode('utf-8')
+            plt.close(fig)
+            
+            return image_base64
+            
+    except Exception as e:
+        print(f"Chart generation error: {e}")
+        return None
+
+def create_returns_chart(symbol: str = HK_SYMBOL, periods: List[str] = None) -> Optional[str]:
+    """Generate returns comparison chart"""
+    if yf is None or plt is None:
+        return None
+    
+    if periods is None:
+        periods = ["1mo", "3mo", "6mo", "1y", "2y", "5y"]
+    
+    try:
+        tk = yf.Ticker(symbol)
+        returns = []
+        labels = []
+        
+        for period in periods:
+            try:
+                hist = tk.history(period=period)
+                if hist is not None and not hist.empty and len(hist) > 1:
+                    start_price = float(hist['Close'].iloc[0])
+                    end_price = float(hist['Close'].iloc[-1])
+                    if start_price:
+                        ret = (end_price - start_price) / start_price * 100
+                        returns.append(ret)
+                        labels.append(period)
+            except:
+                continue
+        
+        if not returns:
+            return None
+        
+        fig, ax = plt.subplots(figsize=(10, 6))
+        colors = ['#A23B72' if r < 0 else '#2E86AB' for r in returns]
+        bars = ax.bar(labels, returns, color=colors, alpha=0.8)
+        
+        ax.axhline(y=0, color='black', linestyle='-', linewidth=0.5)
+        ax.set_title(f"{symbol} Returns by Period", fontsize=16, fontweight='bold')
+        ax.set_xlabel("Period", fontsize=12)
+        ax.set_ylabel("Return (%)", fontsize=12)
+        ax.grid(True, alpha=0.3, axis='y')
+        
+        # Add value labels on bars
+        for bar, ret in zip(bars, returns):
+            height = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width()/2., height,
+                   f'{ret:.1f}%', ha='center', va='bottom' if ret > 0 else 'top',
+                   fontsize=10, fontweight='bold')
+        
+        plt.tight_layout()
+        
+        buffer = BytesIO()
+        plt.savefig(buffer, format='png', dpi=150, bbox_inches='tight')
+        buffer.seek(0)
+        image_base64 = base64.b64encode(buffer.read()).decode('utf-8')
+        plt.close(fig)
+        
+        return image_base64
+        
+    except Exception as e:
+        print(f"Returns chart error: {e}")
+        return None
+
+def create_volume_chart(symbol: str = HK_SYMBOL, period: str = "3mo") -> Optional[str]:
+    """Generate volume chart"""
+    if yf is None or plt is None:
+        return None
+    
+    try:
+        tk = yf.Ticker(symbol)
+        hist = tk.history(period=period)
+        
+        if hist is None or hist.empty:
+            return None
+        
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), 
+                                       gridspec_kw={'height_ratios': [3, 1]})
+        
+        # Price chart
+        ax1.plot(hist.index, hist['Close'], linewidth=2, color='#2E86AB')
+        ax1.set_ylabel("Price (HKD)", fontsize=12)
+        ax1.set_title(f"{symbol} Price & Volume ({period})", fontsize=16, fontweight='bold')
+        ax1.grid(True, alpha=0.3)
+        
+        # Volume chart
+        colors = ['#A23B72' if hist['Close'].iloc[i] < hist['Open'].iloc[i] 
+                  else '#2E86AB' for i in range(len(hist))]
+        ax2.bar(hist.index, hist['Volume'], color=colors, alpha=0.6)
+        ax2.set_ylabel("Volume", fontsize=12)
+        ax2.set_xlabel("Date", fontsize=12)
+        ax2.grid(True, alpha=0.3)
+        
+        # Format x-axis
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+        plt.xticks(rotation=45)
+        
+        plt.tight_layout()
+        
+        buffer = BytesIO()
+        plt.savefig(buffer, format='png', dpi=150, bbox_inches='tight')
+        buffer.seek(0)
+        image_base64 = base64.b64encode(buffer.read()).decode('utf-8')
+        plt.close(fig)
+        
+        return image_base64
+        
+    except Exception as e:
+        print(f"Volume chart error: {e}")
+        return None
 
 # ============================================================
 # SQLite Memory Store
@@ -141,11 +379,9 @@ class MemoryStore:
 MEM = MemoryStore()
 
 # ============================================================
-# Tool Functions (Python implementations)
+# Tool Functions (Enhanced with Chart Support)
 # ============================================================
-
 def tool_memory_get(user_id: str) -> str:
-    """Return user preferences and last 10 turns for personalization."""
     result = {
         "user_id": user_id,
         "prefs": MEM.get_prefs(user_id),
@@ -154,13 +390,11 @@ def tool_memory_get(user_id: str) -> str:
     return json.dumps(result)
 
 def tool_memory_set(user_id: str, key: str, value: str) -> str:
-    """Persist a user preference or note."""
     MEM.set_pref(user_id, key, value)
     result = {"ok": True, "user_id": user_id, "key": key, "value": value}
     return json.dumps(result)
 
 def tool_memory_recent_topics(user_id: str) -> str:
-    """Extract recent topics from conversation history."""
     turns = MEM.recent_turns(user_id, 12)
     topics = []
     for t in turns:
@@ -169,7 +403,8 @@ def tool_memory_recent_topics(user_id: str) -> str:
             topics.append("news")
         if "price" in txt or "%" in txt or "return" in txt or "valuation" in txt:
             topics.append("analysis")
-    # Remove duplicates while preserving order
+        if "chart" in txt or "graph" in txt or "visual" in txt or "plot" in txt:
+            topics.append("visualization")
     seen, uniq = set(), []
     for x in topics:
         if x not in seen:
@@ -179,12 +414,10 @@ def tool_memory_recent_topics(user_id: str) -> str:
     return json.dumps(result)
 
 def get_stock_snapshot(symbol: str = HK_SYMBOL) -> str:
-    """Get current stock snapshot data."""
     if yf is None:
         return json.dumps({
             "symbol": symbol,
             "error": "yfinance not available in this environment.",
-            "hint": "Swap this with your real-time data provider.",
         })
     
     try:
@@ -223,14 +456,12 @@ def get_stock_snapshot(symbol: str = HK_SYMBOL) -> str:
             "market_cap": mcap,
             "one_year_return_pct": one_year_return,
             "timestamp": dt.datetime.utcnow().isoformat() + "Z",
-            "disclaimer": "For education only; not investment advice.",
         }
         return json.dumps(result)
     except Exception as e:
         return json.dumps({"symbol": symbol, "error": str(e)})
 
 def get_historical_returns(symbol: str = HK_SYMBOL, period: str = "5y") -> str:
-    """Calculate historical returns for a given period."""
     if yf is None:
         return json.dumps({"symbol": symbol, "error": "yfinance not available"})
     
@@ -254,10 +485,62 @@ def get_historical_returns(symbol: str = HK_SYMBOL, period: str = "5y") -> str:
     except Exception as e:
         return json.dumps({"symbol": symbol, "error": str(e)})
 
-# ============================================================
-# Tool Declarations for Google GenAI
-# ============================================================
+def generate_price_chart(symbol: str = HK_SYMBOL, period: str = "1y", chart_type: str = "line") -> str:
+    """Tool function for generating price charts"""
+    result = {
+        "symbol": symbol,
+        "period": period,
+        "chart_type": chart_type,
+        "chart_generated": False
+    }
+    
+    chart_data = create_price_chart(symbol, period, chart_type)
+    if chart_data:
+        result["chart_generated"] = True
+        result["message"] = f"Chart generated for {symbol} ({period})"
+    else:
+        result["error"] = "Failed to generate chart"
+    
+    return json.dumps(result)
 
+def generate_returns_chart(symbol: str = HK_SYMBOL) -> str:
+    """Tool function for generating returns comparison chart"""
+    result = {
+        "symbol": symbol,
+        "chart_type": "returns",
+        "chart_generated": False
+    }
+    
+    chart_data = create_returns_chart(symbol)
+    if chart_data:
+        result["chart_generated"] = True
+        result["message"] = f"Returns chart generated for {symbol}"
+    else:
+        result["error"] = "Failed to generate returns chart"
+    
+    return json.dumps(result)
+
+def generate_volume_chart(symbol: str = HK_SYMBOL, period: str = "3mo") -> str:
+    """Tool function for generating volume chart"""
+    result = {
+        "symbol": symbol,
+        "period": period,
+        "chart_type": "volume",
+        "chart_generated": False
+    }
+    
+    chart_data = create_volume_chart(symbol, period)
+    if chart_data:
+        result["chart_generated"] = True
+        result["message"] = f"Volume chart generated for {symbol} ({period})"
+    else:
+        result["error"] = "Failed to generate volume chart"
+    
+    return json.dumps(result)
+
+# ============================================================
+# Tool Declarations (Enhanced)
+# ============================================================
 memory_get_declaration = FunctionDeclaration(
     name="memory_get",
     description="Return user preferences and last 10 turns for personalization.",
@@ -272,7 +555,7 @@ memory_get_declaration = FunctionDeclaration(
 
 memory_set_declaration = FunctionDeclaration(
     name="memory_set",
-    description="Persist a user preference or note (e.g., preferred_language='en', risk_profile='conservative').",
+    description="Persist a user preference or note.",
     parameters={
         "type": "object",
         "properties": {
@@ -286,7 +569,7 @@ memory_set_declaration = FunctionDeclaration(
 
 memory_topics_declaration = FunctionDeclaration(
     name="memory_recent_topics",
-    description="Extract recent topics from conversation history for routing hints.",
+    description="Extract recent topics from conversation history.",
     parameters={
         "type": "object",
         "properties": {
@@ -298,7 +581,7 @@ memory_topics_declaration = FunctionDeclaration(
 
 snapshot_declaration = FunctionDeclaration(
     name="get_stock_snapshot",
-    description="Get current stock price and market data snapshot for MicroPort (0853.HK).",
+    description="Get current stock price and market data for 0853.HK.",
     parameters={
         "type": "object",
         "properties": {
@@ -309,7 +592,7 @@ snapshot_declaration = FunctionDeclaration(
 
 returns_declaration = FunctionDeclaration(
     name="get_historical_returns",
-    description="Calculate historical returns for a given time period.",
+    description="Calculate historical returns for a given period.",
     parameters={
         "type": "object",
         "properties": {
@@ -319,47 +602,117 @@ returns_declaration = FunctionDeclaration(
     }
 )
 
-# Tool mapping for function execution
+price_chart_declaration = FunctionDeclaration(
+    name="generate_price_chart",
+    description="Generate a price chart visualization for the stock. Use this when user asks for price chart, graph, or visual representation of price history.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string", "description": "Stock symbol (default: 0853.HK)"},
+            "period": {"type": "string", "description": "Time period (1mo, 3mo, 6mo, 1y, 2y, 5y)"},
+            "chart_type": {"type": "string", "description": "Chart type: 'line' or 'candlestick'"}
+        }
+    }
+)
+
+returns_chart_declaration = FunctionDeclaration(
+    name="generate_returns_chart",
+    description="Generate a returns comparison chart showing performance across multiple time periods. Use when user asks about returns visualization or performance comparison.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string", "description": "Stock symbol (default: 0853.HK)"}
+        }
+    }
+)
+
+volume_chart_declaration = FunctionDeclaration(
+    name="generate_volume_chart",
+    description="Generate a chart showing price and trading volume. Use when user asks about volume, trading activity, or liquidity.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string", "description": "Stock symbol (default: 0853.HK)"},
+            "period": {"type": "string", "description": "Time period (1mo, 3mo, 6mo, 1y)"}
+        }
+    }
+)
+
 TOOL_FUNCTIONS = {
     "memory_get": tool_memory_get,
     "memory_set": tool_memory_set,
     "memory_recent_topics": tool_memory_recent_topics,
     "get_stock_snapshot": get_stock_snapshot,
     "get_historical_returns": get_historical_returns,
+    "generate_price_chart": generate_price_chart,
+    "generate_returns_chart": generate_returns_chart,
+    "generate_volume_chart": generate_volume_chart,
 }
 
 # ============================================================
-# Agent Configurations
+# Agent System Instructions (Enhanced)
 # ============================================================
-
 GREETER_SYSTEM = """You are a concise, friendly concierge for a MicroPort stock bot.
 If the user greets or writes something short (<= 12 tokens), reply briefly.
-If they ask anything about price, news, filings, valuation, or analysis, explain that you can help with that and provide a helpful response or guide them.
-Always call memory_get at the beginning to respect user preferences (e.g., preferred_language).
+If they ask about price, news, filings, or analysis, provide helpful guidance.
+Always call memory_get at the beginning to respect user preferences.
 Keep answers under 2 sentences unless asked to elaborate.
 
-IMPORTANT: If you ask the user if they want something (e.g., "Would you like me to fetch the latest price?") and they respond with affirmations like "yes", "ok", "sure", "please", "do it", then you MUST actually perform that action using the available tools."""
+IMPORTANT: If you ask if they want something and they say yes/ok/sure, perform that action using tools."""
 
-ANALYST_SYSTEM = """You are a cautious sell-side style analyst for MicroPort (HKEX:0853).
-Before answering, call memory_get to load preferences and recent turns.
-Use tools (get_stock_snapshot, get_historical_returns) for numeric facts and state dates/currencies clearly.
-Provide scenario-based reasoning and mention risks (FX, policy, competition, leverage, regulatory) when relevant.
+ANALYST_SYSTEM = """You are a cautious sell-side analyst for MicroPort (HKEX:0853).
+Call memory_get first to load preferences and context.
+Use tools (get_stock_snapshot, get_historical_returns) for numeric facts.
+
+VISUALIZATION SUPPORT:
+- When user asks for charts, graphs, or visual representations, use the chart generation tools
+- generate_price_chart: for price history visualization
+- generate_returns_chart: for performance comparison across periods
+- generate_volume_chart: for price + volume visualization
+- After calling a chart tool, mention that a chart has been generated
+
+State dates/currencies clearly. Provide scenario-based reasoning.
+Mention risks (FX, policy, competition, leverage, regulatory) when relevant.
 End with: "This is not investment advice."
-If the user asks to remember a preference (language, risk profile), call memory_set.
 
-IMPORTANT: If you ask the user if they want something (e.g., "Would you like me to check the current price?") and they respond with affirmations like "yes", "ok", "sure", "please", "do it", then you MUST actually call the appropriate tool (get_stock_snapshot or get_historical_returns) to fetch the data and provide the information."""
+IMPORTANT: If you ask if they want data/chart and they confirm, call the appropriate tool to fetch/generate it."""
 
 NEWS_SYSTEM = """You specialize in fresh news about MicroPort Scientific (00853.HK).
-Use web search to find recent information from the last 90 days, prioritizing HKEX filings, Reuters, Bloomberg, and company IR.
-Provide a concise digest with dates (YYYY-MM-DD) and source information.
+Use web search for recent information from the last 90 days.
+Prioritize HKEX filings, Reuters, Bloomberg, and company IR.
+Provide concise digest with dates (YYYY-MM-DD) and sources.
 End with: "Sources from search results. Not investment advice."
 
-Search for queries like: "MicroPort 0853.HK news", "MicroPort Scientific HKEX filings", "MicroPort earnings"
+Search queries: "MicroPort 0853.HK news", "MicroPort Scientific HKEX filings"
 
-IMPORTANT: If you ask the user if they want something and they respond with affirmations like "yes", "ok", "sure", "please", "do it", then you MUST actually perform the web search and provide the news summary."""
+IMPORTANT: If you ask about searching and user confirms, perform the web search."""
 
 # ============================================================
-# Chat Session Manager
+# Chart Context Manager
+# ============================================================
+class ChartContext:
+    """Manages chart generation context across requests"""
+    def __init__(self):
+        self.pending_charts = {}  # user_id -> chart_info
+    
+    def set_pending_chart(self, user_id: str, chart_type: str, params: dict):
+        self.pending_charts[user_id] = {
+            "type": chart_type,
+            "params": params,
+            "timestamp": dt.datetime.utcnow().isoformat()
+        }
+    
+    def get_pending_chart(self, user_id: str) -> Optional[dict]:
+        return self.pending_charts.get(user_id)
+    
+    def clear_pending_chart(self, user_id: str):
+        if user_id in self.pending_charts:
+            del self.pending_charts[user_id]
+
+chart_context = ChartContext()
+
+# ============================================================
+# Chat Session Manager (Enhanced)
 # ============================================================
 class ChatSession:
     def __init__(self, user_id: str, system_instruction: str, tools: List[Tool]):
@@ -367,17 +720,17 @@ class ChatSession:
         self.system_instruction = system_instruction
         self.tools = tools
         self.history = []
-        self.pending_action = None  # Track pending actions
+        self.last_chart_request = None
     
-    def send_message(self, message: str, model: str = "gemini-2.0-flash-exp") -> str:
-        """Send a message and handle tool calls."""
-        # Enhanced system instruction to handle confirmations
+    def send_message(self, message: str, model: str = "gemini-2.0-flash-exp") -> tuple[str, Optional[dict]]:
+        """Returns (response_text, chart_info)"""
         enhanced_system = self.system_instruction + """
 
-CONVERSATION CONTEXT AWARENESS:
-- Review the last message in the conversation history before responding
-- If your previous message asked "Would you like me to..." or similar, and the user responds with "yes", "ok", "sure", "please", "go ahead", or similar affirmations, DO NOT just say "ok" - actually perform the action by calling the appropriate tool
-- The conversation history contains the full context - use it to understand what action was proposed"""
+CONVERSATION CONTEXT: Review conversation history before responding.
+If your previous message asked "Would you like me to..." and user says yes/ok/sure,
+DO NOT just acknowledge - actually perform the action by calling the appropriate tool.
+
+CHART GENERATION: When a chart generation tool is called successfully, acknowledge it in your response."""
 
         self.history.append(types.Content(role="user", parts=[types.Part(text=message)]))
         
@@ -389,6 +742,7 @@ CONVERSATION CONTEXT AWARENESS:
         
         max_iterations = 5
         iteration = 0
+        chart_generated = None
         
         while iteration < max_iterations:
             iteration += 1
@@ -400,7 +754,6 @@ CONVERSATION CONTEXT AWARENESS:
                     config=config
                 )
                 
-                # Check if response has function calls
                 has_function_call = False
                 function_responses = []
                 
@@ -411,14 +764,23 @@ CONVERSATION CONTEXT AWARENESS:
                         func_name = fc.name
                         func_args = dict(fc.args) if fc.args else {}
                         
-                        # Add user_id if not present and function expects it
                         if func_name in ["memory_get", "memory_set", "memory_recent_topics"]:
                             if "user_id" not in func_args:
                                 func_args["user_id"] = self.user_id
                         
-                        # Execute the function
                         if func_name in TOOL_FUNCTIONS:
                             result = TOOL_FUNCTIONS[func_name](**func_args)
+                            
+                            # Track chart generation
+                            if func_name.startswith("generate_") and "_chart" in func_name:
+                                result_data = json.loads(result)
+                                if result_data.get("chart_generated"):
+                                    self.last_chart_request = {
+                                        "function": func_name,
+                                        "args": func_args,
+                                        "type": result_data.get("chart_type", "unknown")
+                                    }
+                            
                             function_responses.append(
                                 types.Part(function_response=types.FunctionResponse(
                                     name=func_name,
@@ -426,39 +788,91 @@ CONVERSATION CONTEXT AWARENESS:
                                 ))
                             )
                 
-                # Add assistant's response to history
                 self.history.append(response.candidates[0].content)
                 
                 if has_function_call:
-                    # Add function responses to history
                     self.history.append(types.Content(
                         role="user",
                         parts=function_responses
                     ))
-                    continue  # Loop back to get final response
+                    continue
                 else:
-                    # Extract text response
                     text_response = ""
                     for part in response.candidates[0].content.parts:
                         if hasattr(part, 'text') and part.text:
                             text_response += part.text
-                    return text_response
+                    
+                    # Generate actual chart if requested
+                    if self.last_chart_request:
+                        chart_info = self._generate_actual_chart()
+                        self.last_chart_request = None
+                        return text_response, chart_info
+                    
+                    return text_response, None
                     
             except Exception as e:
-                return f"Error: {str(e)}"
+                return f"Error: {str(e)}", None
         
-        return "Max iterations reached without final response."
+        return "Max iterations reached without final response.", None
+    
+    def _generate_actual_chart(self) -> Optional[dict]:
+        """Generate the actual chart image"""
+        if not self.last_chart_request:
+            return None
+        
+        func_name = self.last_chart_request["function"]
+        args = self.last_chart_request["args"]
+        
+        try:
+            if func_name == "generate_price_chart":
+                symbol = args.get("symbol", HK_SYMBOL)
+                period = args.get("period", "1y")
+                chart_type = args.get("chart_type", "line")
+                image_b64 = create_price_chart(symbol, period, chart_type)
+                if image_b64:
+                    return {
+                        "type": chart_type,
+                        "title": f"{symbol} Price Chart ({period})",
+                        "image_base64": image_b64,
+                        "format": "png"
+                    }
+            
+            elif func_name == "generate_returns_chart":
+                symbol = args.get("symbol", HK_SYMBOL)
+                image_b64 = create_returns_chart(symbol)
+                if image_b64:
+                    return {
+                        "type": "bar",
+                        "title": f"{symbol} Returns Comparison",
+                        "image_base64": image_b64,
+                        "format": "png"
+                    }
+            
+            elif func_name == "generate_volume_chart":
+                symbol = args.get("symbol", HK_SYMBOL)
+                period = args.get("period", "3mo")
+                image_b64 = create_volume_chart(symbol, period)
+                if image_b64:
+                    return {
+                        "type": "combined",
+                        "title": f"{symbol} Price & Volume ({period})",
+                        "image_base64": image_b64,
+                        "format": "png"
+                    }
+        except Exception as e:
+            print(f"Chart generation error: {e}")
+        
+        return None
 
 # ============================================================
-# Session Manager
+# Session Manager (Enhanced)
 # ============================================================
 class SessionManager:
     def __init__(self):
         self.sessions = {}
-        self.user_contexts = {}  # Store user preferences separately
+        self.user_contexts = {}
     
     def get_user_context(self, user_id: str) -> Dict[str, Any]:
-        """Get cached user context to avoid tool calls in news agent."""
         if user_id not in self.user_contexts:
             try:
                 context_str = tool_memory_get(user_id)
@@ -468,7 +882,6 @@ class SessionManager:
         return self.user_contexts[user_id]
     
     def update_user_pref(self, user_id: str, key: str, value: str):
-        """Update user preference and cache."""
         tool_memory_set(user_id, key, value)
         if user_id in self.user_contexts:
             self.user_contexts[user_id]["prefs"][key] = value
@@ -481,7 +894,10 @@ class SessionManager:
                     memory_get_declaration,
                     memory_set_declaration,
                     snapshot_declaration,
-                    returns_declaration
+                    returns_declaration,
+                    price_chart_declaration,
+                    returns_chart_declaration,
+                    volume_chart_declaration
                 ])
             ]
             self.sessions[key] = ChatSession(user_id, ANALYST_SYSTEM, tools)
@@ -490,15 +906,11 @@ class SessionManager:
     def get_news_session(self, user_id: str) -> ChatSession:
         key = f"{user_id}_news"
         if key not in self.sessions:
-            # Get user preferences upfront to include in system instruction
             context = self.get_user_context(user_id)
             prefs = context.get("prefs", {})
             lang = prefs.get("preferred_language", "en")
             
-            # Customize system instruction with preferences
             custom_news_system = NEWS_SYSTEM + f"\n\nUser preferences: Language={lang}"
-            
-            # News agent uses ONLY Google Search (no function calling)
             tools = [Tool(google_search=GoogleSearch())]
             self.sessions[key] = ChatSession(user_id, custom_news_system, tools)
         return self.sessions[key]
@@ -519,233 +931,291 @@ class SessionManager:
 session_manager = SessionManager()
 
 # ============================================================
-# Context-Aware Router with Confirmation Handling
+# Routing Logic (Enhanced)
 # ============================================================
-
 def detect_affirmation(text: str) -> bool:
-    """Check if the message is an affirmation/confirmation."""
     text_lower = text.lower().strip()
     affirmations = [
         "yes", "yeah", "yep", "yup", "sure", "ok", "okay", "fine",
-        "please", "go ahead", "do it", "proceed", "confirm", "absolutely",
-        "definitely", "of course", "right", "correct", "affirmative"
+        "please", "go ahead", "do it", "proceed", "confirm", "absolutely"
     ]
     return any(affirm in text_lower.split() for affirm in affirmations)
 
+def detect_visualization_request(text: str) -> bool:
+    """Check if user is asking for a chart or visualization"""
+    text_lower = text.lower()
+    viz_keywords = ["chart", "graph", "plot", "visual", "show me", "display", 
+                    "visualize", "visualization", "diagram"]
+    return any(kw in text_lower for kw in viz_keywords)
+
 def extract_last_intent(user_id: str) -> Optional[str]:
-    """Extract the last intent from conversation history."""
     turns = MEM.recent_turns(user_id, 5)
     for turn in reversed(turns):
         if turn["role"] == "assistant":
             text = turn["text"].lower()
-            # Check if assistant asked about an action
-            if "would you like" in text or "want me to" in text or "shall i" in text:
-                if "price" in text or "snapshot" in text:
+            if "would you like" in text or "want me to" in text:
+                if "chart" in text or "graph" in text or "visual" in text:
+                    if "price" in text:
+                        return "price_chart"
+                    elif "return" in text or "performance" in text:
+                        return "returns_chart"
+                    elif "volume" in text:
+                        return "volume_chart"
+                elif "price" in text or "snapshot" in text:
                     return "snapshot"
-                elif "news" in text or "headline" in text or "search" in text:
+                elif "news" in text or "headline" in text:
                     return "news"
                 elif "return" in text or "performance" in text:
                     return "returns"
             break
     return None
 
-def route_message(text: str, user_id: str) -> str:
-    """Smart routing with confirmation handling."""
+def route_message(text: str, user_id: str) -> tuple[str, str, Optional[dict]]:
+    """Returns (response, agent_name, chart_data)"""
     text_lower = text.lower()
     
-    # Check if this is a confirmation to a previous question
+    # Handle confirmations
     if detect_affirmation(text) and len(text.split()) <= 5:
         intent = extract_last_intent(user_id)
         if intent == "snapshot":
-            # User confirmed they want price snapshot
             session = session_manager.get_analyst_session(user_id)
-            return session.send_message("Get me the current stock price snapshot for 0853.HK with all key metrics.", model="gemini-2.0-flash-exp")
+            resp, chart = session.send_message("Get me the current stock price snapshot for 0853.HK.")
+            return resp, "analyst", chart
         elif intent == "news":
-            # User confirmed they want news
             session = session_manager.get_news_session(user_id)
-            return session.send_message("Search for and summarize the latest news about MicroPort 0853.HK from the past 30 days.")
+            resp, chart = session.send_message("Search for and summarize latest news about MicroPort 0853.HK.")
+            return resp, "news", chart
         elif intent == "returns":
-            # User confirmed they want returns
             session = session_manager.get_analyst_session(user_id)
-            return session.send_message("Calculate the 1-year return for 0853.HK.", model="gemini-2.0-flash-exp")
+            resp, chart = session.send_message("Calculate the 1-year return for 0853.HK.")
+            return resp, "analyst", chart
+        elif intent == "price_chart":
+            session = session_manager.get_analyst_session(user_id)
+            resp, chart = session.send_message("Generate a price chart for 0853.HK for the last year.")
+            return resp, "analyst", chart
+        elif intent == "returns_chart":
+            session = session_manager.get_analyst_session(user_id)
+            resp, chart = session.send_message("Generate a returns comparison chart for 0853.HK.")
+            return resp, "analyst", chart
+        elif intent == "volume_chart":
+            session = session_manager.get_analyst_session(user_id)
+            resp, chart = session.send_message("Generate a volume chart for 0853.HK.")
+            return resp, "analyst", chart
     
-    # Check for preference setting requests
-    if "remember" in text_lower or "set preference" in text_lower or "save" in text_lower:
-        # Extract key-value if possible
-        if "language" in text_lower:
-            for lang in ["en", "zh-HK", "chinese", "english"]:
-                if lang in text_lower:
-                    session_manager.update_user_pref(user_id, "preferred_language", "zh-HK" if "zh" in lang or "chinese" in lang else "en")
-                    return f"Preference saved: language set to {lang}"
-        if "risk" in text_lower:
-            for risk in ["conservative", "balanced", "aggressive"]:
-                if risk in text_lower:
-                    session_manager.update_user_pref(user_id, "risk_profile", risk)
-                    return f"Preference saved: risk profile set to {risk}"
+    # Check for visualization requests
+    if detect_visualization_request(text):
+        session = session_manager.get_analyst_session(user_id)
+        return *session.send_message(text), "analyst"
     
-    # Check for news-related keywords
-    news_keywords = ["news", "headline", "filing", "announcement", "hkex", "latest", "recent"]
+    # News routing
+    news_keywords = ["news", "headline", "filing", "announcement", "hkex", "latest"]
     if any(kw in text_lower for kw in news_keywords):
         session = session_manager.get_news_session(user_id)
-        return session.send_message(text)
+        return *session.send_message(text), "news"
     
-    # Check for analysis keywords
-    analysis_keywords = ["price", "return", "valuation", "analysis", "snapshot", "performance", "%", "market cap"]
+    # Analysis routing
+    analysis_keywords = ["price", "return", "valuation", "analysis", "snapshot", "performance"]
     if any(kw in text_lower for kw in analysis_keywords):
         session = session_manager.get_analyst_session(user_id)
-        return session.send_message(text, model="gemini-2.0-flash-exp")
+        return *session.send_message(text), "analyst"
     
-    # Default to greeter for short messages or greetings
+    # Greeter for short messages
     if len(text.split()) <= 12:
         session = session_manager.get_greeter_session(user_id)
-        return session.send_message(text)
+        return *session.send_message(text), "greeter"
     
-    # For longer messages without clear keywords, use analyst
+    # Default to analyst
     session = session_manager.get_analyst_session(user_id)
-    return session.send_message(text)
+    return *session.send_message(text), "analyst"
 
-def run_message(text: str, user_id: str = "user-1") -> str:
-    """Main entry point for processing messages."""
-    # Log user turn
-    MEM.log_turn(user_id, "user", text)
-    
-    # Route and get response
-    response = route_message(text, user_id)
-    
-    # Log assistant turn
-    if response:
+# ============================================================
+# API Endpoints (Enhanced)
+# ============================================================
+@app.get("/")
+async def root():
+    return {
+        "message": "MicroPort (0853.HK) Multi-Agent Chatbot API with Visualization",
+        "version": "2.0.0",
+        "features": [
+            "Multi-agent conversation system",
+            "Persistent memory and preferences",
+            "Real-time stock data",
+            "Chart generation (price, returns, volume)",
+            "News search integration"
+        ],
+        "endpoints": {
+            "POST /chat": "Send a message to the chatbot",
+            "GET /memory/{user_id}": "Get user memory and preferences",
+            "POST /preferences/{user_id}": "Set user preferences",
+            "GET /snapshot": "Get current stock snapshot",
+            "GET /chart/price": "Generate price chart",
+            "GET /chart/returns": "Generate returns chart",
+            "GET /chart/volume": "Generate volume chart",
+            "GET /health": "Health check"
+        }
+    }
+
+@app.get("/health")
+async def health():
+    return {
+        "status": "healthy",
+        "timestamp": dt.datetime.utcnow().isoformat() + "Z",
+        "visualization_enabled": plt is not None
+    }
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
+    """Main chat endpoint with visualization support"""
+    try:
+        user_id = request.user_id or "user-1"
+        
+        # Log user message
+        MEM.log_turn(user_id, "user", request.message)
+        
+        # Route and get response with potential chart
+        response, agent, chart_data = route_message(request.message, user_id)
+        
+        # Log assistant response
         MEM.log_turn(user_id, "assistant", response)
-    
-    return response
-
-# ============================================================
-# Streamlit UI
-# ============================================================
-try:
-    import streamlit as st
-    STREAMLIT_AVAILABLE = True
-except Exception:
-    STREAMLIT_AVAILABLE = False
-
-def streamlit_ui():
-    st.set_page_config(page_title="MicroPort HKEX Chatbot", page_icon="📈", layout="wide")
-    st.title("MicroPort (0853.HK) — Multi-Agent Chatbot")
-    st.caption("Greeter • Analyst • News | with memory & charting | Not investment advice")
-
-    # Initialize session state
-    if "user_id" not in st.session_state:
-        st.session_state.user_id = "user-1"
-    if "history" not in st.session_state:
-        st.session_state.history = []
-
-    # Sidebar
-    with st.sidebar:
-        st.subheader("Preferences")
-        user_id = st.text_input("User ID", value=st.session_state.user_id)
-        lang = st.selectbox("Preferred language", ["en", "zh-HK"], index=0)
-        risk = st.selectbox("Risk profile", ["balanced", "conservative", "aggressive"], index=0)
         
-        if st.button("Save preferences"):
-            tool_memory_set(user_id, "preferred_language", lang)
-            tool_memory_set(user_id, "risk_profile", risk)
-            st.success("Preferences saved")
-            st.session_state.user_id = user_id
-
-        st.markdown("---")
-        st.subheader("Quick Actions")
-        q1 = st.button("📊 Snapshot")
-        q2 = st.button("📈 1Y Return")
-        q3 = st.button("📰 Latest Headlines")
-
-        st.markdown("---")
-        st.subheader("Price Chart (6M)")
-        if yf is None:
-            st.info("yfinance unavailable — chart disabled")
-        else:
-            try:
-                tk = yf.Ticker(HK_SYMBOL)
-                hist = tk.history(period="6mo")
-                if hist is not None and not hist.empty:
-                    st.line_chart(hist["Close"], height=180)
-                else:
-                    st.info("No price history available")
-            except Exception as e:
-                st.error(f"Chart error: {e}")
-
-        st.markdown("---")
-        st.subheader("Memory Preview")
-        try:
-            mem_data = json.loads(tool_memory_get(user_id))
-            st.json(mem_data)
-        except Exception as e:
-            st.error(f"Memory error: {e}")
-
-    # Handle quick actions
-    if q1:
-        msg = "Give me a concise price snapshot for 0853.HK (HKD), with date/time."
-        with st.spinner("Processing..."):
-            reply = run_message(msg, user_id=user_id)
-        st.session_state.history.append({"role": "user", "text": msg})
-        st.session_state.history.append({"role": "assistant", "text": reply})
-        st.rerun()
-    
-    if q2:
-        msg = "What is the 1-year total return for 0853.HK?"
-        with st.spinner("Processing..."):
-            reply = run_message(msg, user_id=user_id)
-        st.session_state.history.append({"role": "user", "text": msg})
-        st.session_state.history.append({"role": "assistant", "text": reply})
-        st.rerun()
-    
-    if q3:
-        msg = "Summarize the latest news and HKEX filings for MicroPort (00853.HK) from the last 30 days."
-        with st.spinner("Processing..."):
-            reply = run_message(msg, user_id=user_id)
-        st.session_state.history.append({"role": "user", "text": msg})
-        st.session_state.history.append({"role": "assistant", "text": reply})
-        st.rerun()
-
-    # Display chat history
-    for turn in st.session_state.history:
-        with st.chat_message(turn["role"]):
-            st.markdown(turn["text"])
-
-    # Chat input
-    if prompt := st.chat_input("Ask about MicroPort…"):
-        with st.chat_message("user"):
-            st.markdown(prompt)
+        chart_response = None
+        if chart_data:
+            chart_response = ChartData(**chart_data)
         
-        with st.chat_message("assistant"):
-            with st.spinner("Thinking..."):
-                reply = run_message(prompt, user_id=user_id)
-            st.markdown(reply)
+        return ChatResponse(
+            response=response,
+            user_id=user_id,
+            timestamp=dt.datetime.utcnow().isoformat() + "Z",
+            agent=agent,
+            chart=chart_response
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/memory/{user_id}", response_model=MemoryResponse)
+async def get_memory(user_id: str):
+    """Get user memory and preferences"""
+    try:
+        prefs = MEM.get_prefs(user_id)
+        turns = MEM.recent_turns(user_id, 10)
         
-        st.session_state.history.append({"role": "user", "text": prompt})
-        st.session_state.history.append({"role": "assistant", "text": reply})
+        return MemoryResponse(
+            user_id=user_id,
+            preferences=prefs,
+            recent_turns=turns
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/preferences/{user_id}", response_model=PreferenceResponse)
+async def set_preference(user_id: str, request: PreferenceRequest):
+    """Set user preference"""
+    try:
+        session_manager.update_user_pref(user_id, request.key, request.value)
+        
+        return PreferenceResponse(
+            success=True,
+            user_id=user_id,
+            key=request.key,
+            value=request.value
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/snapshot", response_model=SnapshotResponse)
+async def snapshot(symbol: str = HK_SYMBOL):
+    """Get current stock snapshot"""
+    try:
+        data_str = get_stock_snapshot(symbol)
+        data = json.loads(data_str)
+        
+        return SnapshotResponse(
+            symbol=symbol,
+            data=data,
+            timestamp=dt.datetime.utcnow().isoformat() + "Z"
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/chart/price")
+async def get_price_chart(
+    symbol: str = HK_SYMBOL,
+    period: str = "1y",
+    chart_type: str = "line"
+):
+    """Generate and return price chart"""
+    try:
+        image_b64 = create_price_chart(symbol, period, chart_type)
+        if not image_b64:
+            raise HTTPException(status_code=500, detail="Failed to generate chart")
+        
+        return {
+            "symbol": symbol,
+            "period": period,
+            "chart_type": chart_type,
+            "image_base64": image_b64,
+            "format": "png",
+            "timestamp": dt.datetime.utcnow().isoformat() + "Z"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/chart/returns")
+async def get_returns_chart(symbol: str = HK_SYMBOL):
+    """Generate and return returns comparison chart"""
+    try:
+        image_b64 = create_returns_chart(symbol)
+        if not image_b64:
+            raise HTTPException(status_code=500, detail="Failed to generate chart")
+        
+        return {
+            "symbol": symbol,
+            "chart_type": "returns",
+            "image_base64": image_b64,
+            "format": "png",
+            "timestamp": dt.datetime.utcnow().isoformat() + "Z"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/chart/volume")
+async def get_volume_chart(symbol: str = HK_SYMBOL, period: str = "3mo"):
+    """Generate and return volume chart"""
+    try:
+        image_b64 = create_volume_chart(symbol, period)
+        if not image_b64:
+            raise HTTPException(status_code=500, detail="Failed to generate chart")
+        
+        return {
+            "symbol": symbol,
+            "period": period,
+            "chart_type": "volume",
+            "image_base64": image_b64,
+            "format": "png",
+            "timestamp": dt.datetime.utcnow().isoformat() + "Z"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 # ============================================================
 # Main Entry Point
 # ============================================================
 if __name__ == "__main__":
-    if STREAMLIT_AVAILABLE and len(os.sys.argv) == 1:
-        # Running via streamlit
-        streamlit_ui()
-    else:
-        # CLI mode
-        import argparse
-        parser = argparse.ArgumentParser(description="MicroPort chatbot with memory & UI")
-        parser.add_argument("--once", help="Send one prompt then exit", default=None)
-        args = parser.parse_args()
-
-        if args.once:
-            print(run_message(args.once))
-        else:
-            print("Type a message (Ctrl+C to quit):")
-            try:
-                while True:
-                    msg = input("you> ").strip()
-                    if not msg:
-                        continue
-                    print("bot>", run_message(msg))
-            except KeyboardInterrupt:
-                print("\nBye!")
+    print("=" * 60)
+    print("MicroPort (0853.HK) FastAPI Chatbot with Visualization")
+    print("=" * 60)
+    print(f"\nVisualization enabled: {plt is not None}")
+    print("\nStarting server on http://0.0.0.0:8000")
+    print("\nTo deploy with ngrok:")
+    print("  1. Install ngrok: https://ngrok.com/download")
+    print("  2. Run: ngrok http 8000")
+    print("  3. Use the ngrok URL to access the API")
+    print("\nAPI Documentation: http://localhost:8000/docs")
+    print("\nNew Features:")
+    print("  - Price charts (line/candlestick)")
+    print("  - Returns comparison charts")
+    print("  - Volume analysis charts")
+    print("  - Charts returned as base64 encoded images")
+    print("=" * 60)
+    
+    uvicorn.run(app, host="0.0.0.0", port=8000)
